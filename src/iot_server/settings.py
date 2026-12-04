@@ -256,6 +256,7 @@ else:
 
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_ADMIN_CHAT_ID = os.getenv("TELEGRAM_ADMIN_CHAT_ID", "")
 SUPERSET_ENABLED = os.getenv("SUPERSET_ENABLED", "False") == 'True'
 
 MAILGUN_API_KEY = os.getenv('MAILGUN_API_KEY', '')
