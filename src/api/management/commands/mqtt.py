@@ -1,4 +1,3 @@
-import sys
 from django.utils import timezone
 import json
 import logging
@@ -6,6 +5,7 @@ import time
 import os
 import hashlib
 
+import sentry_sdk
 from device.models.ota import DeviceConfig
 import paho.mqtt.client as mqtt
 from api.utils import process_raw_data
@@ -14,6 +14,7 @@ from device.models import Device
 from django.conf import settings
 from django.core.cache import cache
 from django.core.management.base import BaseCommand
+from django.db import close_old_connections
 
 logger = logging.getLogger('django')
 
@@ -102,6 +103,10 @@ class Command(BaseCommand):
                     ROOT_CA_FILE_PATH,
                 )
 
+        self.connected = False
+        self.loop_running = True
+        client.reconnect_delay_set(min_delay=1, max_delay=120)
+
         try:
             client.connect(
                 host=settings.MQTT_BROKER,
@@ -109,40 +114,46 @@ class Command(BaseCommand):
                 keepalive=int(settings.MQTT_KEEPALIVE)
             )
         except Exception as ex:
-            self._write_health("failed", error=str(ex))
+            self._write_health("failed", error=type(ex).__name__)
+            sentry_sdk.capture_exception(ex)
             raise
 
         client.loop_start()
-        self.loop_running = True
         self._write_health("running")
         self.check_and_send_commands(client)
 
     def on_connect(self, mqtt_client, user_data, flags, rc):
         if rc == 0:
             logger.info('MQTT connected successful')
+            self.connected = True
             self._write_health("running", rc=rc)
             self.subscribe_all_topics(mqtt_client)
-            # self.subscribe_active_clients_topic(mqtt_client)
         else:
-            logger.info('MQTT, Bad connection. Code:', rc)
+            logger.warning('MQTT bad connection code %s', rc)
+            self.connected = False
             self._write_health("failed", rc=rc)
 
     def on_disconnect(self, mqtt_client, userdata, rc=0):
-        logging.info("MQTT disconnected result code " + str(rc))
+        self.connected = False
+        logger.warning("MQTT disconnected result code %s", rc)
         self._write_health("disconnected", rc=rc)
-        mqtt_client.loop_stop()
+        if rc == 0:
+            self.loop_running = False
+            return
+        # Unexpected drop. Leave the network loop running so paho reconnects.
 
     def on_message(self, mqtt_client, user_data, msg):
+        close_old_connections()
         self._write_health("running")
-        logger.info(f'Received message on topic: {msg.topic} with payload: {msg.payload}')
+        logger.info('Received message on topic: %s', msg.topic)
         try:
             self.process_message(msg, mqtt_client)
         except Exception as ex:
-            logger.exception(f'Exception ocurred while processing MQTT message: {ex}')
-            self._write_health("failed", error=str(ex))
-            mqtt_client.loop_stop()
-            self.loop_running = False
-            sys.exit(500)
+            logger.exception('Exception occurred while processing MQTT message')
+            sentry_sdk.capture_exception(ex)
+            self._write_health("running", last_error=type(ex).__name__)
+        finally:
+            close_old_connections()
 
     def on_log(self, mqtt_client, obj, level, string):
         logger.info(f"{level}: {string}")
@@ -783,39 +794,53 @@ class Command(BaseCommand):
         """
         # Get unsent commands
         while self.loop_running:
-            commands = CommandsModal.objects.filter(status='P').order_by('-command_in_time')
-            for command in commands:
-                logger.info("Found command waiting to be processed: %s for device: %s", command.command, command.device.ip_address)
-                device = command.device
-                # get latest active device config
-                cfg = DeviceConfig.objects.filter(
-                    device=device
-                ).order_by('-created_at').first()
-                if cfg is None:
-                    logger.warning("Config not found for device %s", command.device.ip_address)
-                cfg_data = cfg.data if (cfg is not None and cfg.data is not None) else {}
-                dev_mqtt_user = cfg_data.get('mqtt_user', 'Devtest')
-                dev_mqtt_user = dev_mqtt_user if dev_mqtt_user is not None else 'Devtest'
-                dev_mqtt_group = cfg_data.get('group_id', 'Devtest')
-                dev_mqtt_group = dev_mqtt_group if dev_mqtt_group is not None else 'Devtest'
-
-                default_command_topic = MQTT_ENABLED_DEVICE_COMMANDS.get(command.command, '')
-                if default_command_topic is None or default_command_topic == '':
-                    default_command_topic = MQTT_ENABLED_DEVICE_COMMANDS.get('cmd-req', '')
-                command_topic = default_command_topic.format(
-                    dev_mqtt_user=dev_mqtt_user,
-                    device_alias=device.alias,
-                    device_group=dev_mqtt_group
-                )
-                logger.info("Publishing MQTT %s: %s %s", command_topic, command.command, command.param)
-                payload = json.dumps({
-                    "command": f"{command.command} {command.param}".strip(),
-                    "device": device.alias,
-                    "command_id": command.id.hex[-10:],
-                })
-                client.publish(command_topic, payload, 1)
-                command.status = 'S' # Sent
-                command.command_read_time = timezone.now()
-                command.save()
-            self._write_health("running", pending_commands=commands.count())
+            close_old_connections()
+            if not getattr(self, 'connected', False):
+                self._write_health("disconnected")
+                time.sleep(10)
+                continue
+            try:
+                self._publish_pending_commands(client)
+                self._write_health("running")
+            except Exception as ex:
+                logger.exception('MQTT command publish loop failed')
+                sentry_sdk.capture_exception(ex)
+                self._write_health("running", last_error=type(ex).__name__)
+            finally:
+                close_old_connections()
             time.sleep(10)
+
+    def _publish_pending_commands(self, client):
+        commands = CommandsModal.objects.filter(status='P').order_by('-command_in_time')
+        for command in commands:
+            logger.info(
+                "Found command waiting to be processed: %s for device: %s",
+                command.command,
+                command.device.ip_address,
+            )
+            device = command.device
+            cfg = DeviceConfig.objects.filter(device=device).order_by('-created_at').first()
+            if cfg is None:
+                logger.warning("Config not found for device %s", command.device.ip_address)
+            cfg_data = cfg.data if (cfg is not None and cfg.data is not None) else {}
+            dev_mqtt_user = cfg_data.get('mqtt_user') or 'Devtest'
+            dev_mqtt_group = cfg_data.get('group_id') or 'Devtest'
+
+            default_command_topic = MQTT_ENABLED_DEVICE_COMMANDS.get(command.command, '')
+            if not default_command_topic:
+                default_command_topic = MQTT_ENABLED_DEVICE_COMMANDS.get('cmd-req', '')
+            command_topic = default_command_topic.format(
+                dev_mqtt_user=dev_mqtt_user,
+                device_alias=device.alias,
+                device_group=dev_mqtt_group,
+            )
+            logger.info("Publishing MQTT %s: %s %s", command_topic, command.command, command.param)
+            payload = json.dumps({
+                "command": f"{command.command} {command.param}".strip(),
+                "device": device.alias,
+                "command_id": command.id.hex[-10:],
+            })
+            client.publish(command_topic, payload, 1)
+            command.status = 'S'
+            command.command_read_time = timezone.now()
+            command.save()
