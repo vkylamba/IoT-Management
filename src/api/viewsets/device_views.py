@@ -29,6 +29,29 @@ def _normalize_favorite_device_ids(favorite_devices):
     return normalized_ids
 
 
+def _is_query_flag_enabled(value):
+    return str(value or '').strip().lower() in {'1', 'true', 'yes', 'y'}
+
+
+def _is_device_recently_active(device, now=None):
+    """Match the device list UI: active if last sync was within 24 hours."""
+    other_data = device.other_data or {}
+    last_data_sync_time = other_data.get('last_data_sync_time')
+    if not last_data_sync_time:
+        return False
+
+    try:
+        last_sync = datetime.datetime.strptime(
+            last_data_sync_time,
+            settings.TIME_FORMAT_STRING
+        )
+    except (TypeError, ValueError):
+        return False
+
+    now = now or datetime.datetime.utcnow()
+    return (now - last_sync).total_seconds() < 24 * 60 * 60
+
+
 class DeviceViewSet(viewsets.ViewSet):
     """
         ViewSet to provide uviews related to data analysis.
@@ -45,6 +68,7 @@ class DeviceViewSet(viewsets.ViewSet):
         page = int(request.GET.get('page', 1))
         page_size = int(request.GET.get('page_size', 10))
         search_term = request.GET.get('search_term', '').strip()
+        active_only = _is_query_flag_enabled(request.GET.get('active_only'))
         
         # Get user's devices
         devices = user.device_list(return_objects=True)
@@ -59,6 +83,13 @@ class DeviceViewSet(viewsets.ViewSet):
                        isinstance(device.mac, str) and search_term in device.mac.lower() or
                        isinstance(device.device_contact_number, str) and search_term in device.device_contact_number.lower() or
                        isinstance(device.address, str) and search_term in device.address.lower()]
+
+        if active_only:
+            now = datetime.datetime.utcnow()
+            devices = [
+                device for device in devices
+                if _is_device_recently_active(device, now=now)
+            ]
 
         # Pagination
         paginator = Paginator(devices, page_size)
