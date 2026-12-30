@@ -29,4 +29,5 @@ django-anymail==9.2
 django-axes[ipware]==6.3.1
 django-ipware==7.0.1
 prometheus-client==0.21.1
+whitenoise==6.7.0
 # pytest-django==4.5.2
