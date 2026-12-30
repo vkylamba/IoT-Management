@@ -96,3 +96,12 @@ class AuthLockoutTests(TestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertIn("auth_login_attempts_total", response.content.decode("utf-8"))
+
+    def test_axes_admin_changelist_loads_on_djongo(self):
+        self.user.is_staff = True
+        self.user.is_superuser = True
+        self.user.save()
+        self.client.force_login(self.user)
+
+        response = self.client.get("/admin/axes/accessattempt/")
+        self.assertEqual(response.status_code, 200)
