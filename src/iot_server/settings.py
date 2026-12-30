@@ -10,6 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/4.1/ref/settings/
 """
 import os
+from datetime import timedelta
 from pathlib import Path
 
 import sentry_sdk
@@ -51,13 +52,14 @@ INSTALLED_APPS = [
     'drf_yasg',
     'corsheaders',
     'anymail',
+    'axes',
 
     # Local apps
     'device',
     'dashboard',
     'event',
     'asset',
-    'api',
+    'api.apps.ApiConfig',
 ]
 
 CLICKHOUSE_ENABLED = all([
@@ -80,7 +82,59 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    # AxesMiddleware should stay last so lockout responses can be formatted.
+    'axes.middleware.AxesMiddleware',
 ]
+
+
+def _env_bool(name, default=False):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return str(value).strip().lower() in {"1", "true", "yes", "y"}
+
+
+def _env_list(name, default):
+    raw_value = os.getenv(name)
+    if raw_value is None or not str(raw_value).strip():
+        return list(default)
+    return [item.strip() for item in str(raw_value).split(",") if item.strip()]
+
+
+AUTHENTICATION_BACKENDS = [
+    # AxesStandaloneBackend must be first so locked users never reach ModelBackend.
+    "axes.backends.AxesStandaloneBackend",
+    "django.contrib.auth.backends.ModelBackend",
+]
+
+# Login lockout: 3 consecutive failures block that username or IP for 10 minutes.
+AXES_ENABLED = _env_bool("AXES_ENABLED", True)
+AXES_FAILURE_LIMIT = int(os.getenv("AXES_FAILURE_LIMIT", 3))
+AXES_COOLOFF_TIME = timedelta(minutes=int(os.getenv("AXES_COOLOFF_MINUTES", 10)))
+AXES_LOCKOUT_PARAMETERS = _env_list("AXES_LOCKOUT_PARAMETERS", ["username", "ip_address"])
+AXES_RESET_ON_SUCCESS = _env_bool("AXES_RESET_ON_SUCCESS", True)
+AXES_RESET_COOL_OFF_ON_FAILURE_DURING_LOCKOUT = _env_bool(
+    "AXES_RESET_COOL_OFF_ON_FAILURE_DURING_LOCKOUT",
+    True,
+)
+AXES_HANDLER = os.getenv("AXES_HANDLER", "axes.handlers.cache.AxesCacheHandler")
+AXES_CACHE = os.getenv("AXES_CACHE", "default")
+AXES_USERNAME_FORM_FIELD = "username"
+AXES_USERNAME_CALLABLE = "api.auth_protection.get_axes_username"
+AXES_LOCKOUT_CALLABLE = "api.auth_protection.lockout_response"
+AXES_HTTP_RESPONSE_CODE = int(os.getenv("AXES_HTTP_RESPONSE_CODE", 429))
+METRICS_TOKEN = os.getenv("METRICS_TOKEN", "")
+AXES_ENABLE_ADMIN = _env_bool("AXES_ENABLE_ADMIN", False)
+AXES_ENABLE_ACCESS_FAILURE_LOG = False
+AXES_DISABLE_ACCESS_LOG = True
+AXES_VERBOSE = True
+AXES_COOLOFF_MESSAGE = (
+    "Too many failed login attempts. This user or IP is temporarily blocked."
+)
+# django-axes migrations are incompatible with djongo/Mongo. Lockouts use Redis.
+MIGRATION_MODULES = {
+    "axes": None,
+}
 
 ROOT_URLCONF = 'iot_server.urls'
 
@@ -338,6 +392,11 @@ LOGGING = {
     "version": 1,  # the dictConfig format version
     "disable_existing_loggers": False,  # retain the default loggers
     "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "verbose",
+            "level": "INFO",
+        },
         "device": {
             "class": "device.log_handler.DeviceLogHandler",
             "filename": os.path.join(MEDIA_ROOT, "device-logs/device.log"),
@@ -358,6 +417,16 @@ LOGGING = {
         "device": {
             "level": "DEBUG",
             "handlers": ["device"],
+        },
+        "axes": {
+            "level": "INFO",
+            "handlers": ["console"],
+            "propagate": False,
+        },
+        "api.auth": {
+            "level": "INFO",
+            "handlers": ["console"],
+            "propagate": False,
         },
         # 'django.db.backends': {
         #     'level': 'DEBUG',
